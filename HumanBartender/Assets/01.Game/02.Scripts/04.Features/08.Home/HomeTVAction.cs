@@ -5,7 +5,10 @@ using HumanBartender.CutsceneStudio;
 using UnityEngine;
 using VContainer;
 
-/// <summary>TV 전원과 방송 컷씬을 처리한다. 선택지 로딩·표시는 공통 상호작용, 주변 방송은 Ambient 대상이 맡는다.</summary>
+/// <summary>
+/// TV 전원과 방송 컷씬을 처리한다. 선택지 로딩·표시는 공통 상호작용, 주변 방송은 Ambient 대상이 맡는다.
+/// 그날 방송은 TV가 활성화될 때와 날짜가 바뀔 때 미리 준비해 두고, 메뉴는 그 결과로 바로 연다.
+/// </summary>
 [DisallowMultipleComponent]
 public sealed class HomeTVAction : MonoBehaviour, IWorldInteractionAction
 {
@@ -23,6 +26,10 @@ public sealed class HomeTVAction : MonoBehaviour, IWorldInteractionAction
     [Inject] private WorldAmbientDialogueController ambient;
     private CancellationTokenSource execution;
     private int currentDay;
+    private ProgrammePreparation programme;
+    /// <summary>방송을 준비하는 함수. 테스트가 Addressables 대신 바꿔 넣는다.</summary>
+    internal Func<string, CancellationToken, UniTask<StudioPlaybackService.PreparedSequence>> PrepareProgramme =
+        (id, token) => StudioPlaybackService.PrepareAsync(id, token);
     public bool IsPoweredOn { get; private set; }
     public bool CanExecute => isActiveAndEnabled && execution == null && powerVisual != null &&
         ambientBroadcast != null && conditions != null;
@@ -31,6 +38,8 @@ public sealed class HomeTVAction : MonoBehaviour, IWorldInteractionAction
     {
         currentDay = GameStateManager.Instance.CurrentDay;
         SetPower(false);
+        // 끝나지 않은 상호작용이 남아 있으면 그 finally의 SynchronizeDay가 맞춘다.
+        if (execution == null) RefreshProgramme();
     }
 
     private void Update() => SynchronizeDay();
@@ -38,16 +47,21 @@ public sealed class HomeTVAction : MonoBehaviour, IWorldInteractionAction
     internal void SynchronizeDay()
     {
         int day = GameStateManager.Instance.CurrentDay;
-        if (currentDay == day) return;
-        currentDay = day;
-        execution?.Cancel();
-        SetPower(false);
+        if (currentDay != day)
+        {
+            currentDay = day;
+            execution?.Cancel();
+            SetPower(false);
+        }
+        // 상호작용이 쓰고 있는 방송은 그 상호작용이 끝난 뒤(ExecuteAsync의 finally)에 바꾼다.
+        if (execution == null) RefreshProgramme();
     }
 
     private void OnDisable()
     {
         execution?.Cancel();
         SetPower(false);
+        if (execution == null) ReleaseProgramme();
     }
 
     /// <summary>
@@ -79,7 +93,10 @@ public sealed class HomeTVAction : MonoBehaviour, IWorldInteractionAction
         try
         {
             string id = programmeIdPrefix + currentDay;
-            using var prepared = await StudioPlaybackService.PrepareAsync(id, token);
+            // 준비가 끝났으면 같은 프레임에 메뉴를 열고, 진행 중이면 새로 시작하지 않고 그 준비를 기다린다.
+            // 이 상호작용이 끝날 때까지 보관한 방송은 바뀌거나 해제되지 않는다(SynchronizeDay·OnDisable 참고).
+            var today = programme;
+            var prepared = today.IsCompleted ? today.Result : await today.WaitAsync(token);
             token.ThrowIfCancellationRequested();
             var selected = await context.ChooseOutsideChoices(menuSceneId, null, choice => choice != "watch" || prepared != null, token);
             token.ThrowIfCancellationRequested();
@@ -108,4 +125,73 @@ public sealed class HomeTVAction : MonoBehaviour, IWorldInteractionAction
         }
     }
 
+    /// <summary>오늘 방송 준비를 맞춘다. 비활성화·파괴된 TV는 보관한 방송을 놓는다.</summary>
+    private void RefreshProgramme()
+    {
+        if (this == null || !isActiveAndEnabled) { ReleaseProgramme(); return; }
+        if (programme != null && programme.Day == currentDay) return;
+        ReleaseProgramme();
+        programme = new ProgrammePreparation(currentDay, programmeIdPrefix + currentDay, PrepareProgramme);
+    }
+
+    private void ReleaseProgramme()
+    {
+        var released = programme;
+        programme = null;
+        released?.Dispose();
+    }
+
+    /// <summary>
+    /// 하루치 방송 준비 한 건. 준비한 방송(Addressables 핸들)은 Dispose까지 보관해 메뉴를 다시 열거나 방송을 본 뒤에도 쓴다.
+    /// 방송이 없거나 준비에 실패하면 결과는 null이고 그날은 다시 시도하지 않는다. 집에 다시 들어오거나 날짜가 바뀌면 새로 준비한다.
+    /// </summary>
+    private sealed class ProgrammePreparation : IDisposable
+    {
+        public readonly int Day;
+        private readonly CancellationTokenSource cancellation = new();
+        private readonly UniTask<StudioPlaybackService.PreparedSequence> task;
+        private StudioPlaybackService.PreparedSequence result;
+        private bool disposed;
+
+        public ProgrammePreparation(int day, string id,
+            Func<string, CancellationToken, UniTask<StudioPlaybackService.PreparedSequence>> prepare)
+        {
+            Day = day;
+            task = RunAsync(id, prepare).Preserve();
+        }
+
+        public bool IsCompleted => task.Status != UniTaskStatus.Pending;
+        public StudioPlaybackService.PreparedSequence Result => result;
+
+        /// <summary>진행 중인 준비를 기다린다. 기다리는 쪽이 취소돼도 준비는 계속된다.</summary>
+        public UniTask<StudioPlaybackService.PreparedSequence> WaitAsync(CancellationToken token) =>
+            IsCompleted ? UniTask.FromResult(result) : task.AttachExternalCancellation(token);
+
+        private async UniTask<StudioPlaybackService.PreparedSequence> RunAsync(string id,
+            Func<string, CancellationToken, UniTask<StudioPlaybackService.PreparedSequence>> prepare)
+        {
+            StudioPlaybackService.PreparedSequence value;
+            try { value = await prepare(id, cancellation.Token); }
+            catch (OperationCanceledException) { return null; }
+            catch (Exception error)
+            {
+                Debug.LogWarning("[HomeTV] 방송 준비 실패: " + id + " · " + error.Message);
+                return null;
+            }
+            // 준비 도중 놓였으면(날짜 변경·비활성화) 받은 방송을 바로 돌려준다.
+            if (disposed) { value?.Dispose(); return null; }
+            result = value;
+            return value;
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            cancellation.Cancel();
+            cancellation.Dispose();
+            result?.Dispose();
+            result = null;
+        }
+    }
 }
